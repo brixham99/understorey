@@ -19,7 +19,7 @@ ground shimmers. When all 6 are found the kiwi settles in, then a new afternoon 
 with a new seed. Self-play (autopilot) finishes in roughly 35-45 s.
 
 Controls: left stick move (relative to camera), A or X probe with the beak, right stick
-look around (springs back), Guide or Back+Start quit. Keyboard: WASD, Space/J, Esc.
+look around (springs back), Back, Guide or Back+Start quit. Keyboard: WASD, Space/J, Esc.
 With no controller it plays itself (autopilot).
 Debug env: UNDERSTOREY_SEED=n, UNDERSTOREY_NOHUD=1.
 

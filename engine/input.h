@@ -32,6 +32,7 @@ typedef struct {
     double next_scan;
     unsigned char keys[KEY_CNT / 8 + 1];
     unsigned pad_held;
+    unsigned quit_block;                /* quit buttons already held at open; ignore until release */
 } mgs_input;
 
 void mgs_input_init(mgs_input *in);

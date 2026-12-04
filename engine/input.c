@@ -7,6 +7,13 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#ifndef KEY_RECORD
+#define KEY_RECORD 167
+#endif
+#ifndef KEY_ONSCREEN_KEYBOARD
+#define KEY_ONSCREEN_KEYBOARD 0x278
+#endif
+
 #define BIT(a, b) (((a)[(b) / 8] >> ((b) % 8)) & 1)
 
 static const int k_abs[] = { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE, ABS_HAT0X, ABS_HAT0Y };
@@ -23,36 +30,21 @@ static void drop(mgs_input *in, int i) {
     in->dev[in->ndev].fd = -1;
 }
 
-static void scan(mgs_input *in) {
-    for (int n = 0; n < 32 && in->ndev < MGS_MAX_DEV; n++) {
-        char path[32];
-        snprintf(path, sizeof path, "/dev/input/event%d", n);
-        int known = 0;
-        for (int i = 0; i < in->ndev; i++) if (!strcmp(in->dev[i].path, path)) known = 1;
-        if (known) continue;
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
-        unsigned char ev[EV_CNT / 8 + 1] = {0}, keys[KEY_CNT / 8 + 1] = {0};
-        ioctl(fd, EVIOCGBIT(0, sizeof ev), ev);
-        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
-        int kind = 0;
-        if (BIT(ev, EV_ABS) && BIT(ev, EV_KEY) && BIT(keys, BTN_SOUTH)) kind = 1;
-        else if (BIT(ev, EV_KEY) && BIT(keys, KEY_ESC) && BIT(keys, KEY_W) && BIT(keys, KEY_SPACE)) kind = 2;
-        if (!kind) { close(fd); continue; }
-        mgs_idev *d = &in->dev[in->ndev++];
-        memset(d, 0, sizeof *d);
-        d->fd = fd; d->kind = kind;
-        snprintf(d->path, sizeof d->path, "%s", path);
-        ioctl(fd, EVIOCGNAME(sizeof d->name - 1), d->name);
-        if (kind == 1)
-            for (unsigned k = 0; k < sizeof k_abs / sizeof *k_abs; k++) {
-                struct input_absinfo ai;
-                if (ioctl(fd, EVIOCGABS(k_abs[k]), &ai) == 0) {
-                    d->amin[k_abs[k]] = ai.minimum; d->amax[k_abs[k]] = ai.maximum; d->aval[k_abs[k]] = ai.value;
-                }
-            }
-        printf("input: %s '%s' on %s\n", kind == 1 ? "gamepad" : "keyboard", d->name, path);
+static int already(const mgs_input *in, const char *path) {
+    for (int i = 0; i < in->ndev; i++) if (!strcmp(in->dev[i].path, path)) return 1;
+    return 0;
+}
+
+/* Consumer Control / Keyboard collections xpadneo attaches beside the pad
+ * (same name, with a suffix). Skip the Mouse collection — no useful keys. */
+static int pad_sibling(const mgs_input *in, const char *name) {
+    if (strstr(name, " Mouse")) return 0;
+    for (int i = 0; i < in->ndev; i++) {
+        if (in->dev[i].kind != 1) continue;
+        size_t n = strlen(in->dev[i].name);
+        if (n && !strncmp(name, in->dev[i].name, n) && name[n] == ' ') return 1;
     }
+    return 0;
 }
 
 static unsigned pad_button(int code) {
@@ -63,7 +55,13 @@ static unsigned pad_button(int code) {
     case BTN_WEST: return MGS_Y;      /* ... and Xbox Y as BTN_Y (== BTN_WEST) */
     case BTN_TL: return MGS_LB;
     case BTN_TR: return MGS_RB;
-    case BTN_SELECT: case KEY_BACK: return MGS_BACK;
+    case BTN_SELECT:
+    case KEY_BACK:
+    case KEY_RECORD:                  /* Share on some xpadneo / hid mappings */
+    case KEY_ONSCREEN_KEYBOARD:       /* Share on this Pi's xpadneo Consumer Control (code 632) */
+    case KEY_EXIT:
+    case KEY_SELECT:
+        return MGS_BACK;
     case BTN_START: case KEY_MENU: return MGS_START;
     case BTN_MODE: case KEY_HOMEPAGE: return MGS_GUIDE;
     case BTN_THUMBL: return MGS_LS;
@@ -74,6 +72,69 @@ static unsigned pad_button(int code) {
     case BTN_DPAD_RIGHT: return MGS_RIGHT;
     }
     return 0;
+}
+
+/* Snapshot current keys and drop queued events so a held Back from launch
+ * (or a stale press still in the evdev queue) cannot quit immediately. */
+static void ingest_device_state(mgs_input *in, mgs_idev *d) {
+    if (d->kind == 1 || d->kind == 3) {
+        unsigned char keys[KEY_CNT / 8 + 1] = {0};
+        if (ioctl(d->fd, EVIOCGKEY(sizeof keys), keys) == 0) {
+            for (int c = 0; c < KEY_CNT; c++) {
+                if (!BIT(keys, c)) continue;
+                unsigned b = pad_button(c);
+                if (!b) continue;
+                in->pad_held |= b;
+                if (b & (MGS_BACK | MGS_START | MGS_GUIDE)) in->quit_block |= b;
+            }
+        }
+    }
+    struct input_event ev[64];
+    while (read(d->fd, ev, sizeof ev) > 0) {}
+}
+
+static void add_dev(mgs_input *in, int fd, int kind, const char *path, const char *name) {
+    mgs_idev *d = &in->dev[in->ndev++];
+    memset(d, 0, sizeof *d);
+    d->fd = fd; d->kind = kind;
+    snprintf(d->path, sizeof d->path, "%s", path);
+    snprintf(d->name, sizeof d->name, "%s", name);
+    if (kind == 1)
+        for (unsigned k = 0; k < sizeof k_abs / sizeof *k_abs; k++) {
+            struct input_absinfo ai;
+            if (ioctl(fd, EVIOCGABS(k_abs[k]), &ai) == 0) {
+                d->amin[k_abs[k]] = ai.minimum; d->amax[k_abs[k]] = ai.maximum; d->aval[k_abs[k]] = ai.value;
+            }
+        }
+    ingest_device_state(in, d);
+    const char *label = kind == 1 ? "gamepad" : kind == 3 ? "pad keys" : "keyboard";
+    printf("input: %s '%s' on %s\n", label, d->name, path);
+}
+
+static void scan(mgs_input *in) {
+    /* Pass 0: gamepads (BTN_SOUTH) and keyboards. Pass 1: xpadneo sidecars
+     * that share the pad's name prefix (Consumer Control carries Share). */
+    for (int pass = 0; pass < 2 && in->ndev < MGS_MAX_DEV; pass++) {
+        for (int n = 0; n < 32 && in->ndev < MGS_MAX_DEV; n++) {
+            char path[32], name[64];
+            snprintf(path, sizeof path, "/dev/input/event%d", n);
+            if (already(in, path)) continue;
+            int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) continue;
+            unsigned char ev[EV_CNT / 8 + 1] = {0}, keys[KEY_CNT / 8 + 1] = {0};
+            ioctl(fd, EVIOCGBIT(0, sizeof ev), ev);
+            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+            memset(name, 0, sizeof name);
+            ioctl(fd, EVIOCGNAME(sizeof name - 1), name);
+            int kind = 0;
+            if (pass == 0) {
+                if (BIT(ev, EV_ABS) && BIT(ev, EV_KEY) && BIT(keys, BTN_SOUTH)) kind = 1;
+                else if (BIT(ev, EV_KEY) && BIT(keys, KEY_ESC) && BIT(keys, KEY_W) && BIT(keys, KEY_SPACE)) kind = 2;
+            } else if (BIT(ev, EV_KEY) && pad_sibling(in, name)) kind = 3;
+            if (!kind) { close(fd); continue; }
+            add_dev(in, fd, kind, path, name);
+        }
+    }
 }
 
 static unsigned key_button(int code) {
@@ -114,7 +175,7 @@ void mgs_input_poll(mgs_input *in, double now) {
                 const struct input_event *e = &ev[k];
                 if (e->type == EV_ABS && e->code < MGS_ABS_N) d->aval[e->code] = e->value;
                 else if (e->type == EV_KEY && e->value != 2) {
-                    if (d->kind == 1) {
+                    if (d->kind == 1 || d->kind == 3) {
                         unsigned b = pad_button(e->code);
                         if (e->value) { in->pad_held |= b; in->pressed |= b; } else in->pad_held &= ~b;
                     } else if (e->code < KEY_CNT) {
@@ -162,7 +223,11 @@ void mgs_input_poll(mgs_input *in, double now) {
     }
 #undef K
     in->held = held;
-    if ((held & MGS_GUIDE) || ((held & (MGS_BACK | MGS_START)) == (MGS_BACK | MGS_START))) in->quit = 1;
+    in->quit_block &= held;             /* released buttons may quit on the next press */
+    unsigned q = held & ~in->quit_block;
+    if ((q & (MGS_GUIDE | MGS_BACK)) ||
+        ((q & (MGS_BACK | MGS_START)) == (MGS_BACK | MGS_START)))
+        in->quit = 1;
 }
 
 void mgs_input_close(mgs_input *in) {

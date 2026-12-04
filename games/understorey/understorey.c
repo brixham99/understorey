@@ -832,7 +832,7 @@ static int init(mgs_app *app, int w, int h) {
     G.sun = v3_norm(v3(-0.45f, 0.62f, -0.64f));
     build_world();
     G.proj = m4_perspective(FOV, (float)w / h, 0.1f, 600.0f);
-    printf("understorey: %dx%d. Left stick move, A probe, right stick look, Guide or Back+Start quits\n", w, h);
+    printf("understorey: %dx%d. Left stick move, A probe, right stick look, Back, Guide or Back+Start quits\n", w, h);
     return 0;
 }
 

@@ -7,7 +7,7 @@
 # echoed here once the game has finished.
 #
 # Exit status:
-#   0        normal quit (Xbox Guide, Back+Start, keyboard Esc, or a stop signal
+#   0        normal quit (Xbox Back, Guide, Back+Start, keyboard Esc, or a stop signal
 #            such as SIGTERM sent to play.sh or the game)
 #   non-zero real failure (not built, already running, sudo/openvt failure,
 #            display failure, crash)
