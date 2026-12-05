@@ -1,5 +1,11 @@
 # Understorey
 
+![A kiwi foraging through ferns in a sun-dappled native forest, with shafts of light falling across the leaf litter](screenshots/kiwi.png)
+
+| Sniffing out kai | Under the canopy |
+|:---:|:---:|
+| ![The kiwi among tree ferns, with three of six kai found on the HUD and the daylight bar ticking down](screenshots/foraging.png) | ![The kiwi coming through a fern on a forest slope, with two kai found and tall trunks in the mist ahead](screenshots/canopy.png) |
+
 Part of **Modern Game Studio**: small, bare-metal-style 3D games for the Raspberry Pi 5.
 Written in C with no SDL, no engine and no GPU API. Pixels go from our own software rasteriser
 straight into DRM/KMS dumb buffers at 480x270 (integer-upscaled to 1080p), and input is read raw
