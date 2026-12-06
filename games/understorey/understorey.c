@@ -711,7 +711,7 @@ typedef struct {
 } frame_ubo;
 
 static struct {
-    int iw, ih;
+    int iw, ih, pw, ph;       /* render size; post-pass (volume/bloom) reference size, MGS_POSTH */
     GLuint P_ter, P_terS, P_sol, P_solS, P_fern, P_fernS, P_pts, P_vol, P_vblur, P_sky, P_bri, P_fin, P_flat;
     GLint u_fern_nf, u_fern_pin, u_fernS_nf, u_fernS_pin, u_fin_night, u_flat_screen, u_flat_col;
     GLuint ubo;
@@ -864,6 +864,7 @@ static void upload_world(void) {
 
 static void gpu_init(int iw, int ih) {
     R.iw = iw; R.ih = ih;
+    R.ph = mgs_env_int("MGS_POSTH", 270);       /* mist and bloom buffers stay at 270-line size (look and cost) */ R.pw = iw * R.ph / ih;
     R.P_ter = prog("terrain", S_terrain_vs, S_terrain_fs, 0, 1);
     R.P_terS = prog("terrain-shadow", S_terrain_vs, S_terrain_fs, 1, 0);
     R.P_sol = prog("solid", S_solid_vs, S_solid_fs, 0, 1);
@@ -915,7 +916,7 @@ static void gpu_init(int iw, int ih) {
     make_template(0, 7, 4); make_template(1, 7, 2); make_template(2, 9, 4); make_template(3, 9, 2);
     make_noise();
 
-    R.shadowSize = 1024;
+    R.shadowSize = mgs_env_int("MGS_SHADOW", 512);      /* 512: the shadow pass is fill-bound; frees ~4 ms for the higher render size */
     R.shadowTex = tex2d(GL_DEPTH_COMPONENT24, R.shadowSize, R.shadowSize, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, GL_LINEAR, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
@@ -923,9 +924,9 @@ static void gpu_init(int iw, int ih) {
     R.sceneTex = tex2d(GL_R11F_G11F_B10F, iw, ih, GL_RGB, GL_HALF_FLOAT, GL_LINEAR, 0);
     R.depthTex = tex2d(GL_DEPTH_COMPONENT24, iw, ih, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, GL_NEAREST, 0);
     R.sceneFbo = fbo(R.sceneTex, R.depthTex);
-    R.volTex = tex2d(GL_RGBA16F, iw / 3, ih / 3, GL_RGBA, GL_HALF_FLOAT, GL_LINEAR, 0); R.volFbo = fbo(R.volTex, 0);
-    R.vol2Tex = tex2d(GL_RGBA16F, iw / 3, ih / 3, GL_RGBA, GL_HALF_FLOAT, GL_LINEAR, 0); R.vol2Fbo = fbo(R.vol2Tex, 0);
-    R.b1Tex = tex2d(GL_R11F_G11F_B10F, iw / 4, ih / 4, GL_RGB, GL_HALF_FLOAT, GL_LINEAR, 0); R.b1Fbo = fbo(R.b1Tex, 0);
+    R.volTex = tex2d(GL_RGBA16F, R.pw / 3, R.ph / 3, GL_RGBA, GL_HALF_FLOAT, GL_LINEAR, 0); R.volFbo = fbo(R.volTex, 0);
+    R.vol2Tex = tex2d(GL_RGBA16F, R.pw / 3, R.ph / 3, GL_RGBA, GL_HALF_FLOAT, GL_LINEAR, 0); R.vol2Fbo = fbo(R.vol2Tex, 0);
+    R.b1Tex = tex2d(GL_R11F_G11F_B10F, R.pw / 4, R.ph / 4, GL_RGB, GL_HALF_FLOAT, GL_LINEAR, 0); R.b1Fbo = fbo(R.b1Tex, 0);
     R.ldrTex = tex2d(GL_RGBA8, iw, ih, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, 0); R.ldrFbo = fbo(R.ldrTex, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -1116,6 +1117,8 @@ static void gl_render(void) {
     glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D, R.texNoise2);
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
 
+    mgs_gl_linewidth(R.ih / 270.0f);
+    mgs_gl_mark(0);
     /* ---- pass 1: sun shadow map ---- */
     g_tri_acc = &R.stris;
     glBindFramebuffer(GL_FRAMEBUFFER, R.shadowFbo);
@@ -1133,6 +1136,7 @@ static void gl_render(void) {
     }
     glDisable(GL_POLYGON_OFFSET_FILL);
 
+    mgs_gl_mark(1);
     /* ---- pass 2: the forest, lit per pixel, into a small HDR target ---- */
     g_tri_acc = &R.tris;
     glBindFramebuffer(GL_FRAMEBUFFER, R.sceneFbo);
@@ -1165,22 +1169,25 @@ static void gl_render(void) {
     glDepthMask(GL_TRUE); glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
 
+    mgs_gl_mark(2);
     /* ---- pass 3: haze, mist pockets and god rays at 1/3 res, softened ---- */
     glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, R.depthTex);
     glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, R.texHeight);
-    glViewport(0, 0, R.iw / 3, R.ih / 3);
+    glViewport(0, 0, R.pw / 3, R.ph / 3);
     glBindFramebuffer(GL_FRAMEBUFFER, R.volFbo);
     glUseProgram(R.P_vol); quad_pass();
     glBindFramebuffer(GL_FRAMEBUFFER, R.vol2Fbo);
     glUseProgram(R.P_vblur);
     glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, R.volTex); quad_pass();
     glBindTexture(GL_TEXTURE_2D, R.vol2Tex);
+    mgs_gl_mark(3);
     /* ---- pass 4: bloom at quarter res from the fogged frame ---- */
     {
-    glViewport(0, 0, R.iw / 4, R.ih / 4);
+    glViewport(0, 0, R.pw / 4, R.ph / 4);
     glBindFramebuffer(GL_FRAMEBUFFER, R.b1Fbo);
     glUseProgram(R.P_bri);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, R.sceneTex); quad_pass(); }
+    mgs_gl_mark(4);
     /* ---- pass 5: composite + tone map + grade into the chunky LDR frame, then the HUD ---- */
     glViewport(0, 0, R.iw, R.ih);
     glBindFramebuffer(GL_FRAMEBUFFER, R.ldrFbo);     /* always the LDR target: GL framebuffers are bottom-up, the scanout is top-down, present() flips */
@@ -1192,7 +1199,7 @@ static void gl_render(void) {
     if (!G.nohud) {
         glUseProgram(R.P_flat); glUniform2f(R.u_flat_screen, R.iw, R.ih);
         glBindVertexArray(R.vaoFlat); glBindBuffer(GL_ARRAY_BUFFER, R.vboFlat); nhud = 0;
-        int s = R.ih / 270; if (s < 1) s = 1;
+        float s = R.ih / 270.0f; if (s < 1) s = 1;      /* HUD scales with the render height */
         for (int k = 0; k < NFOOD; k++) {
             int x = (6 + k * 8) * s, y = 6 * s;
             uint32_t col = k < G.nfound ? 0xF2E2B0 : 0x3A4A36;
@@ -1266,11 +1273,12 @@ static void on_crash(int s) { mgs_gl_emergency(); signal(s, SIG_DFL); raise(s); 
 
 int main(int argc, char **argv) {
     glopts o; memset(&o, 0, sizeof o);
+    mgs_gl_set_default_res(544, 306);      /* built-in render size (MGS_RES overrides; --height restores the old 270-line behaviour) */
     o.ih = 270; o.shot_frame = 120; o.burst = 1;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : 0;
         if (!strcmp(a, "--headless")) o.headless = 1;
-        else if (!strcmp(a, "--height") && v) { o.ih = atoi(v); i++; }
+        else if (!strcmp(a, "--height") && v) { o.ih = atoi(v); mgs_gl_set_default_res(0, 0); i++; }
         else if (!strcmp(a, "--seconds") && v) { o.seconds = atof(v); i++; }
         else if (!strcmp(a, "--shot") && v) { o.shot = v; i++; }
         else if (!strcmp(a, "--shot-frame") && v) { o.shot_frame = atoi(v); i++; }
@@ -1285,7 +1293,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--kiwi-cam") && v) { g_cam_close = (float)atof(v); i++; }
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             printf("usage: %s [--headless] [--seconds S] [--shot out.ppm|DIR] [--shot-frame N] [--burst K]\n"
-                   "          [--height 270|360] [--raw out.rgb] [--wav out.wav] [--bench] [--ferns N] [--kiwi-cam DIST]\n", argv[0]);
+                   "          [--height H] (MGS_RES=WxH, MGS_SHADOW=N, MGS_POSTH=N override the defaults) [--raw out.rgb] [--wav out.wav] [--bench] [--ferns N] [--kiwi-cam DIST]\n", argv[0]);
             return 0;
         }
     }
@@ -1294,9 +1302,12 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
 
     mgs_gl g;
+    int ew = 0, eh = 0, envres = mgs_gl_env_res(&ew, &eh);      /* MGS_RES=WxH overrides --height */
+    if (envres) o.ih = eh;
     if (mgs_gl_open(&g, o.headless, o.ih)) return 1;
     int ih = o.ih, iw = ih * 16 / 9;
     if (!o.headless && g.h > 0) iw = (int)((float)ih * g.w / g.h + 0.5f) & ~1;
+    if (o.headless && envres) iw = ew;
 
     G.w = iw; G.h = ih;
     G.rng = 0x5EED1234u;
@@ -1319,6 +1330,7 @@ int main(int argc, char **argv) {
     FILE *raw = o.raw ? fopen(o.raw, "wb") : 0;
     uint32_t seed_seen = G.seed;
     const double DT = 1.0 / 60.0;
+    { long sk = mgs_env_int("MGS_SKIP", 0); mgs_input z; memset(&z, 0, sizeof z); for (long i = 0; i < sk; i++) update(0, &z, (float)DT); }   /* fast-forward the demo to a chosen scene */
     double start = now_s(), prev = start, acc = 0, stat_t = start, rsum = 0, rmax = 0;
     long frame = 0, sframes = 0;
     long tri_sum = 0, stri_sum = 0;
@@ -1341,7 +1353,7 @@ int main(int argc, char **argv) {
             prev = now_s(); acc = 0;
         }
         double r0 = now_s();
-        gl_render();
+        gl_render(); mgs_gl_mark(5);
         if (o.bench) glFinish();
         double rms = (now_s() - r0) * 1000;
         rsum += rms; if (rms > rmax) rmax = rms;
@@ -1358,6 +1370,7 @@ int main(int argc, char **argv) {
         }
         if (raw) fwrite(read_frame(), 3, (size_t)iw * ih, raw);
         if (!o.headless) present(&g);
+        mgs_gl_tick();
 #ifdef UNDERSTOREY_SOUND
         if (o.headless && getenv("UNDERSTOREY_PACE_MS")) usleep((useconds_t)(atoi(getenv("UNDERSTOREY_PACE_MS")) * 1000));  /* gentle on a shared GPU */
 #endif

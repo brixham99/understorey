@@ -18,6 +18,19 @@
 static int g_tty = -1;
 static double ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
 
+
+int mgs_env_int(const char *name, int def) { const char *e = getenv(name); return e && *e ? atoi(e) : def; }
+static int g_defw, g_defh;
+void mgs_gl_set_default_res(int w, int h) { g_defw = w; g_defh = h; }
+int mgs_gl_env_res(int *w, int *h) {
+    const char *e = getenv("MGS_RES"); int a = 0, b = 0;
+    if (e && sscanf(e, "%dx%d", &a, &b) == 2 && a >= 160 && b >= 90 && a <= 4096 && b <= 4096) { *w = a & ~1; *h = b; return 1; }
+    if (g_defw <= 0 || g_defh <= 0) return 0;
+    a = g_defw; b = g_defh;
+    *w = a & ~1; *h = b;
+    return 1;
+}
+
 static int pick_output(mgs_gl *g) {
     drmModeRes *res = drmModeGetResources(g->fd);
     if (!res) return -1;
@@ -76,8 +89,10 @@ static uint32_t prop_id(int fd, uint32_t obj, uint32_t type, const char *name, u
 
 /* find the CRTC's primary plane and its properties so frames can be shown scaled up by the display hardware */
 static void setup_plane(mgs_gl *g, int want_h) {
+    int rw = 0, rh = 0, env = mgs_gl_env_res(&rw, &rh);
     g->scale = 1; g->mw = g->w; g->mh = g->h;
-    if (want_h <= 0 || g->h / want_h < 2) return;
+    if (env && rw >= g->mw && rh >= g->mh) return;                /* MGS_RES at (or above) the display mode: native, no scaling */
+    if (!env && (want_h <= 0 || g->h / want_h < 2)) return;
     if (drmSetClientCap(g->fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) || drmSetClientCap(g->fd, DRM_CLIENT_CAP_ATOMIC, 1)) return;
     drmModeRes *res = drmModeGetResources(g->fd);
     int ci = -1;
@@ -94,6 +109,18 @@ static void setup_plane(mgs_gl *g, int want_h) {
     if (!g->plane) return;
     static const char *nm[11] = { "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H" };
     for (int i = 0; i < 10; i++) if (!(g->pid[i] = prop_id(g->fd, g->plane, DRM_MODE_OBJECT_PLANE, nm[i], 0, 0))) { g->plane = 0; return; }
+    if (env) {          /* any size: surface WxH, fitted into the mode by the plane scaler (nearest when the ratio is whole, else the default filter) */
+        double f = (double)g->mw / rw, fy = (double)g->mh / rh; if (fy < f) f = fy;
+        int whole = f == (int)f && rw * (int)f <= g->mw && rh * (int)f <= g->mh;
+        const char *flt = getenv("MGS_FILTER");
+        int nearest = flt ? !strcmp(flt, "nearest") : whole;
+        g->filt_prop = prop_id(g->fd, g->plane, DRM_MODE_OBJECT_PLANE, "SCALING_FILTER", &g->filt_val, nearest ? "Nearest Neighbor" : "Default");
+        g->w = rw; g->h = rh; g->scale = (int)f ? (int)f : 1;
+        g->dw = (int)(rw * f + 0.5) & ~1; g->dh = (int)(rh * f + 0.5);
+        if (g->dw > g->mw) g->dw = g->mw;
+        if (g->dh > g->mh) g->dh = g->mh;
+        return;
+    }
     g->filt_prop = prop_id(g->fd, g->plane, DRM_MODE_OBJECT_PLANE, "SCALING_FILTER", &g->filt_val, "Nearest Neighbor");
     g->scale = g->h / want_h;
     g->w = (g->mw / g->scale) & ~1; g->h = g->mh / g->scale;
@@ -101,7 +128,7 @@ static void setup_plane(mgs_gl *g, int want_h) {
 
 static int plane_commit(mgs_gl *g, uint32_t fb) {
     drmModeAtomicReq *q = drmModeAtomicAlloc();
-    int dw = g->w * g->scale, dh = g->h * g->scale;
+    int dw = g->dw ? g->dw : g->w * g->scale, dh = g->dh ? g->dh : g->h * g->scale;
     uint64_t v[10] = { fb, g->crtc, 0, 0, (uint64_t)g->w << 16, (uint64_t)g->h << 16, (uint64_t)((g->mw - dw) / 2), (uint64_t)((g->mh - dh) / 2), (uint64_t)dw, (uint64_t)dh };
     for (int i = 0; i < 10; i++) drmModeAtomicAddProperty(q, g->plane, g->pid[i], v[i]);
     if (g->first && g->filt_prop && g->filt_val) drmModeAtomicAddProperty(q, g->plane, g->filt_prop, g->filt_val - 1);
@@ -158,7 +185,8 @@ int mgs_gl_open(mgs_gl *g, int headless, int want_h) {
         if (g->fd < 0) { fprintf(stderr, "gl: no DRM card with a connected output\n"); return -1; }
         g->saved = drmModeGetCrtc(g->fd, g->crtc);
         setup_plane(g, want_h);
-        if (g->scale > 1) printf("gl: %dx%d surface, x%d by the display's plane scaler%s\n", g->w, g->h, g->scale, g->filt_val ? " (nearest)" : "");
+        if (g->dw) printf("gl: %dx%d surface, scaled to %dx%d by the display's plane scaler (%s filter)\n", g->w, g->h, g->dw, g->dh, g->filt_val ? "chosen" : "default");
+        else if (g->scale > 1) printf("gl: %dx%d surface, x%d by the display's plane scaler%s\n", g->w, g->h, g->scale, g->filt_val ? " (nearest)" : "");
     }
     g->gbm = gbm_create_device(g->fd);
     if (!g->gbm) { fprintf(stderr, "gl: gbm_create_device failed\n"); return -1; }
@@ -174,7 +202,9 @@ int mgs_gl_open(mgs_gl *g, int headless, int want_h) {
 
 static unsigned g_seq0, g_seq1, g_nflip, g_busy, g_fail;
 static void on_flip(int fd, unsigned seq, unsigned s, unsigned us, void *data) { (void)fd; (void)s; (void)us; if (!g_nflip++) g_seq0 = seq; g_seq1 = seq; *(int *)data = 0; }
-void mgs_gl_flipstats(void) { if (g_nflip > 1) printf("gl: %u flips over %u vblanks (%u busy retries, %u dropped)\n", g_nflip - 1, g_seq1 - g_seq0, g_busy, g_fail); }
+static void frame_report(void);
+void mgs_gl_flipstats(void) {
+    frame_report(); if (g_nflip > 1) printf("gl: %u flips over %u vblanks (%u busy retries, %u dropped)\n", g_nflip - 1, g_seq1 - g_seq0, g_busy, g_fail); }
 
 static void wait_flip(mgs_gl *g) {
     drmEventContext ev; memset(&ev, 0, sizeof ev);
@@ -270,4 +300,51 @@ GLuint mgs_gl_program(const char *name, const char **vs, const char **fs) {
     if (!ok) { char log[4096]; glGetProgramInfoLog(p, sizeof log, 0, log); fprintf(stderr, "gl: %s link:\n%s\n", name, log); exit(1); }
     glDeleteShader(a); glDeleteShader(b);
     return p;
+}
+
+/* ---- measurement helpers (all off unless their env var is set) ---- */
+#define MAXF (1 << 17)
+static float g_ft[MAXF]; static int g_nft; static double g_last;
+void mgs_gl_tick(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("MGS_FRAMELOG") != 0;
+    if (!on) return;
+    double t = ms_now();
+    if (g_last > 0 && g_nft < MAXF) g_ft[g_nft++] = (float)(t - g_last);
+    g_last = t;
+}
+static int cmpf(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static double g_pt[8]; static long g_pn; static double g_pl;
+static void frame_report(void) {
+    const char *lg = getenv("MGS_FRAMELOG");
+    if (!lg || g_nft < 10) return;
+    if (*lg && strcmp(lg, "1")) { FILE *f = fopen(lg, "w"); if (f) { for (int i = 0; i < g_nft; i++) fprintf(f, "%.3f\n", g_ft[i]); fclose(f); } }
+    int w = mgs_env_int("MGS_WARMUP", 120); if (w > g_nft / 2) w = g_nft / 2;
+    int n = g_nft - w; float *a = malloc(sizeof(float) * n); double sum = 0; int late = 0, miss = 0;
+    for (int i = 0; i < n; i++) { a[i] = g_ft[w + i]; sum += a[i]; if (a[i] > 16.667f * 1.25f) late++; if (a[i] > 16.667f * 1.5f) miss++; }
+    qsort(a, n, sizeof(float), cmpf);
+    printf("framestats: %d frames  avg %.2f ms (%.1f fps)  p50 %.2f  p95 %.2f  p99 %.2f  p99.9 %.2f  max %.2f  >20.8ms %d  >25ms (missed vblank) %d\n",
+           n, sum / n, 1000.0 * n / sum, a[n / 2], a[(int)(n * 0.95)], a[(int)(n * 0.99)], a[(int)(n * 0.999)], a[n - 1], late, miss);
+    free(a);
+    if (g_pn) {
+        static const char *nm[6] = { "shadow", "scene", "volume", "bloom", "final+hud", "(tail)" };
+        printf("passtime ms (glFinish between passes, so slower than a pipelined frame):");
+        double tot = 0; for (int i = 1; i <= 5; i++) { printf("  %s %.2f", nm[i - 1], g_pt[i] / g_pn); tot += g_pt[i] / g_pn; }
+        printf("  | total %.2f\n", tot);
+    }
+}
+void mgs_gl_mark(int id) {
+    static int on = -1;
+    if (on < 0) on = getenv("MGS_PASSTIME") != 0;
+    if (!on) return;
+    glFinish();
+    double t = ms_now();
+    if (id == 0) g_pn++; else if (id < 8) g_pt[id] += t - g_pl;
+    g_pl = t;
+}
+void mgs_gl_linewidth(float px) {
+    float r[2] = { 1, 1 }; glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, r);
+    if (px < 1) px = 1;
+    if (px > r[1]) px = r[1];
+    glLineWidth(px);
 }
