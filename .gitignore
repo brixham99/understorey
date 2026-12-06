@@ -3,3 +3,4 @@ obj/
 shots/
 *.ppm
 *.mp4
+obj-gl/

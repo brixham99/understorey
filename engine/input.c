@@ -2,6 +2,7 @@
 #include "input.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -111,6 +112,11 @@ static void add_dev(mgs_input *in, int fd, int kind, const char *path, const cha
     printf("input: %s '%s' on %s\n", label, d->name, path);
 }
 
+/* Devices that are neither pads nor keyboards (HDMI jack, power button...) are remembered by inode so the
+ * 2-second rescan does not reopen them: closing an evdev node can block for tens of ms, which made every
+ * rescan a visible hitch (~0.1-0.2 s on the Pi 5). */
+static struct { ino_t ino; time_t ct; int key; char name[64]; } g_rej[32];
+
 static void scan(mgs_input *in) {
     /* Pass 0: gamepads (BTN_SOUTH) and keyboards. Pass 1: xpadneo sidecars
      * that share the pad's name prefix (Consumer Control carries Share). */
@@ -119,6 +125,10 @@ static void scan(mgs_input *in) {
             char path[32], name[64];
             snprintf(path, sizeof path, "/dev/input/event%d", n);
             if (already(in, path)) continue;
+            struct stat st;
+            if (stat(path, &st)) continue;
+            if (g_rej[n].ino == st.st_ino && g_rej[n].ct == st.st_ctime &&
+                !(pass == 1 && g_rej[n].key && pad_sibling(in, g_rej[n].name))) continue;
             int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0) continue;
             unsigned char ev[EV_CNT / 8 + 1] = {0}, keys[KEY_CNT / 8 + 1] = {0};
@@ -131,7 +141,11 @@ static void scan(mgs_input *in) {
                 if (BIT(ev, EV_ABS) && BIT(ev, EV_KEY) && BIT(keys, BTN_SOUTH)) kind = 1;
                 else if (BIT(ev, EV_KEY) && BIT(keys, KEY_ESC) && BIT(keys, KEY_W) && BIT(keys, KEY_SPACE)) kind = 2;
             } else if (BIT(ev, EV_KEY) && pad_sibling(in, name)) kind = 3;
-            if (!kind) { close(fd); continue; }
+            if (!kind) {
+                g_rej[n].ino = st.st_ino; g_rej[n].ct = st.st_ctime; g_rej[n].key = BIT(ev, EV_KEY) != 0;
+                memcpy(g_rej[n].name, name, sizeof name);
+                close(fd); continue;
+            }
             add_dev(in, fd, kind, path, name);
         }
     }

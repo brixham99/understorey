@@ -9,9 +9,15 @@ RUNDIR=/tmp/mgs-run
 STATUS=$RUNDIR/$GAME.status
 GPID=$RUNDIR/$GAME.pid
 OWNER=$(stat -c %U "$ROOT")
+OWNER_HOME=$(getent passwd "$OWNER" | cut -d: -f6)
+[ -n "$OWNER_HOME" ] || OWNER_HOME=/home/$OWNER
+export HOME="$OWNER_HOME"
+export MESA_SHADER_CACHE_DIR="${HOME}/.cache/mesa"
 
 rm -f "$LOG"
-mkdir -p "$RUNDIR"; chown "$OWNER" "$RUNDIR" 2>/dev/null
+mkdir -p "$RUNDIR" "$MESA_SHADER_CACHE_DIR"
+chown "$OWNER" "$RUNDIR" 2>/dev/null
+chown -R "$OWNER" "$MESA_SHADER_CACHE_DIR" 2>/dev/null
 if [ "$(id -un)" = "$OWNER" ]; then RUN=""; else RUN="setpriv --reuid=$OWNER --regid=$OWNER --init-groups"; fi
 $RUN "$ROOT/bin/$GAME" > "$LOG" 2>&1 < /dev/null &
 pid=$!
