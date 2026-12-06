@@ -861,7 +861,7 @@ static float cam_blocked(vec3 from, vec3 to) {
 static void update(mgs_app *app, const mgs_input *in, float dt) {
     (void)app;
     G.t += dt;
-    float lx = in->lx, ly = in->ly;
+    float lx = -in->lx, ly = in->ly;     /* camera looks down +Z at yaw 0, so screen-right is -X; invert stick X so left is left */
     G.autopilot = !in->pad_connected && !in->kbd_connected;
 
     /* dusk creeps in */
