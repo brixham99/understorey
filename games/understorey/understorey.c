@@ -1247,6 +1247,20 @@ static int save_ppm(const char *path) {
 /* ------------------------------------------------------------------ */
 static int g_hold;
 static volatile sig_atomic_t g_quit;
+#ifdef UNDERSTOREY_SOUND
+#include "sound.c"
+static FILE *g_wav; static long g_wavn;
+static void wav_hdr(FILE *f, long frames) {
+    uint32_t db = (uint32_t)frames * 4, h[11] = { 0x46464952u, 36 + db, 0x45564157u, 0x20746d66u, 16, 0x00020001u, MGS_SR, MGS_SR * 4, 0x00100004u, 0x61746164u, db };
+    fseek(f, 0, SEEK_SET); fwrite(h, 4, 11, f);
+}
+static void snd_step(void) {
+    snd_frame();
+    if (g_wav) { int16_t b[800 * 2]; mgs_audio_render(b, 800); fwrite(b, 4, 800, g_wav); g_wavn += 800; }
+}
+#else
+static void snd_step(void) {}
+#endif
 static void on_quit(int s) { (void)s; g_quit = 1; }
 static void on_crash(int s) { mgs_gl_emergency(); signal(s, SIG_DFL); raise(s); }
 
@@ -1264,11 +1278,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--raw") && v) { o.raw = v; i++; }
         else if (!strcmp(a, "--bench")) o.bench = 1;
         else if (!strcmp(a, "--hold")) g_hold = 1;
+#ifdef UNDERSTOREY_SOUND
+        else if (!strcmp(a, "--wav") && v) { g_wav = fopen(v, "wb"); if (g_wav) wav_hdr(g_wav, 0); i++; }
+#endif
         else if (!strcmp(a, "--ferns") && v) { g_extra = atoi(v); i++; }
         else if (!strcmp(a, "--kiwi-cam") && v) { g_cam_close = (float)atof(v); i++; }
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             printf("usage: %s [--headless] [--seconds S] [--shot out.ppm|DIR] [--shot-frame N] [--burst K]\n"
-                   "          [--height 270|360] [--raw out.rgb] [--bench] [--ferns N] [--kiwi-cam DIST]\n", argv[0]);
+                   "          [--height 270|360] [--raw out.rgb] [--wav out.wav] [--bench] [--ferns N] [--kiwi-cam DIST]\n", argv[0]);
             return 0;
         }
     }
@@ -1295,6 +1312,10 @@ int main(int argc, char **argv) {
 
     mgs_input in; memset(&in, 0, sizeof in);
     if (!o.headless) mgs_input_init(&in);
+#ifdef UNDERSTOREY_SOUND
+    if (!o.headless || g_wav) snd_start(!o.headless);
+    printf("understorey: procedural sound %s (Start toggles mute; MGS_VOLUME=0..4, MGS_MUTE=1)\n", SG.on ? "on" : "off");
+#endif
     FILE *raw = o.raw ? fopen(o.raw, "wb") : 0;
     uint32_t seed_seen = G.seed;
     const double DT = 1.0 / 60.0;
@@ -1309,7 +1330,10 @@ int main(int argc, char **argv) {
         if (!o.headless) mgs_input_poll(&in, now);
         int stepped = 0;
         if (g_hold && o.shot && frame > o.shot_frame) acc = 0;     /* --hold: freeze the game after the shot frame so the screen can be compared with it */
-        while (acc >= DT) { update(0, &in, (float)DT); acc -= DT; stepped = 1; }
+        while (acc >= DT) { update(0, &in, (float)DT); snd_step(); acc -= DT; stepped = 1; }
+#ifdef UNDERSTOREY_SOUND
+        if (in.pressed & MGS_START) mgs_audio_toggle_mute();
+#endif
         if (stepped) mgs_input_clear_pressed(&in);
         if (G.seed != seed_seen) {        /* the game started a new afternoon: rebuild the GPU forest */
             seed_seen = G.seed;
@@ -1334,6 +1358,9 @@ int main(int argc, char **argv) {
         }
         if (raw) fwrite(read_frame(), 3, (size_t)iw * ih, raw);
         if (!o.headless) present(&g);
+#ifdef UNDERSTOREY_SOUND
+        if (o.headless && getenv("UNDERSTOREY_PACE_MS")) usleep((useconds_t)(atoi(getenv("UNDERSTOREY_PACE_MS")) * 1000));  /* gentle on a shared GPU */
+#endif
         frame++; sframes++;
         double t = now_s();
         if (t - stat_t >= 2.0) {
@@ -1349,6 +1376,10 @@ int main(int argc, char **argv) {
     double wall = now_s() - start;
     printf("understorey: %ld frames in %.1f s (%.1f fps)\n", frame, wall, frame / wall);
     if (raw) fclose(raw);
+#ifdef UNDERSTOREY_SOUND
+    mgs_audio_close();
+    if (g_wav) { wav_hdr(g_wav, g_wavn); fclose(g_wav); printf("understorey: wrote %.1f s of audio\n", g_wavn / (double)MGS_SR); }
+#endif
     if (!o.headless) mgs_input_close(&in);
     mgs_gl_flipstats(); mgs_gl_close(&g);
     return 0;

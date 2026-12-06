@@ -31,13 +31,15 @@ obj-gl/understorey/shaders.h: $(GLSHADERS)
 	  sed -e 's,/\*.*\*/,,g' -e 's/^[ \t]*//' -e 's/[ \t]*$$//' -e '/^$$/d' \
 	      -e 's# *\([]+=*/<>,;:?(){}\&|![-]\) *#\1#g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n"/' $$f; echo ";"; done > $@
 
-obj-gl/games/understorey/understorey.o: games/understorey/understorey.c games/understorey-sw/understorey.c obj-gl/understorey/shaders.h engine/*.h
+# Procedural sound is compiled in (engine/audio.c, games/understorey/sound.c).
+# libpulse-simple / ALSA are dlopen()ed at run time; no extra build deps.
+obj-gl/games/understorey/understorey.o: games/understorey/understorey.c games/understorey/sound.c games/understorey-sw/understorey.c obj-gl/understorey/shaders.h engine/*.h
 	@mkdir -p $(dir $@)
-	$(CC) $(GLCFLAGS) -Iengine -Iobj-gl/understorey -c $< -o $@
+	$(CC) $(GLCFLAGS) -DUNDERSTOREY_SOUND -Iengine -Iobj-gl/understorey -c $< -o $@
 
-bin/understorey: obj-gl/games/understorey/understorey.o $(GLEOBJ)
+bin/understorey: obj-gl/games/understorey/understorey.o obj-gl/engine/audio.o $(GLEOBJ)
 	@mkdir -p bin
-	$(CC) $(GLCFLAGS) -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,-z,norelro -Wl,-z,common-page-size=64 -Wl,--hash-style=gnu -Wl,--build-id=none -o $@ $^ $(LDLIBS) $(GLLIBS)
+	$(CC) $(GLCFLAGS) -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,-z,norelro -Wl,-z,common-page-size=64 -Wl,--hash-style=gnu -Wl,--build-id=none -o $@ $^ $(LDLIBS) $(GLLIBS) -lpthread
 	strip $@
 
 .SECONDARY:
