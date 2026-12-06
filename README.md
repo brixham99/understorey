@@ -66,6 +66,8 @@ in the background and comes back when the game quits.
                        switches back to tty1 (exit 0 = normal quit, non-zero = failure)
     tools/run-on-vt.sh helper started by play.sh on tty7 (drops from root to zen, records
                        status, and points Mesa's shader cache at a writable directory)
+    tools/scanout.c    dumps what the display is really scanning out (drmModeGetFB2 + PRIME mmap, run as
+                       root while the game is up): proof of what is on the TV, not a GL readback
     Makefile
 
 

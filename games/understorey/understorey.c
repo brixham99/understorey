@@ -1043,7 +1043,6 @@ static void hud_rect(float x, float y, float w, float h, uint32_t col) {
     }
 }
 
-static GLuint g_out;   /* display: draw the final image straight into this scanout FBO (0 = the LDR target) */
 static void gl_render(void) {
     R.tris = R.stris = 0; R.ndraw = 0;
     float dusk = G.dusk;
@@ -1184,7 +1183,7 @@ static void gl_render(void) {
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, R.sceneTex); quad_pass(); }
     /* ---- pass 5: composite + tone map + grade into the chunky LDR frame, then the HUD ---- */
     glViewport(0, 0, R.iw, R.ih);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_out ? g_out : R.ldrFbo);     /* straight into the scanout buffer when it is our size */
+    glBindFramebuffer(GL_FRAMEBUFFER, R.ldrFbo);     /* always the LDR target: GL framebuffers are bottom-up, the scanout is top-down, present() flips */
     glUseProgram(R.P_fin);
     glUniform1f(R.u_fin_night, dusk > 0.85f ? (dusk - 0.85f) / 0.15f * 0.45f : 0.0f);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, R.sceneTex);
@@ -1208,16 +1207,18 @@ static void gl_render(void) {
     G.cam = savecam;
 }
 
+/* GL framebuffers are bottom-up (row 0 = bottom); a scanout buffer is read top-down (row 0 = top). Drawing
+   into the scanout FBO therefore shows the picture upside down, so the frame is copied in with a flipped blit
+   (the readback path flips on its own, which is why captures never showed it). */
 static void present(mgs_gl *g) {
-    if (g_out) { mgs_gl_swap(g); return; }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, R.ldrFbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mgs_gl_target(g));
     glViewport(0, 0, g->w, g->h);
-    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     int s = g->h / R.ih; if (s < 1) s = 1;
     if (R.iw * s > g->w) s = g->w / R.iw;
     int ox = (g->w - R.iw * s) / 2, oy = (g->h - R.ih * s) / 2;
-    glBlitFramebuffer(0, 0, R.iw, R.ih, ox, oy, ox + R.iw * s, oy + R.ih * s, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (ox || oy || R.iw * s != g->w || R.ih * s != g->h) { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); }
+    glBlitFramebuffer(0, 0, R.iw, R.ih, ox, oy + R.ih * s, ox + R.iw * s, oy, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     mgs_gl_swap(g);
 }
 
@@ -1244,6 +1245,7 @@ static int save_ppm(const char *path) {
 /* ------------------------------------------------------------------ */
 /* main loop: fixed 60 Hz logic, vsynced presentation                  */
 /* ------------------------------------------------------------------ */
+static int g_hold;
 static volatile sig_atomic_t g_quit;
 static void on_quit(int s) { (void)s; g_quit = 1; }
 static void on_crash(int s) { mgs_gl_emergency(); signal(s, SIG_DFL); raise(s); }
@@ -1261,6 +1263,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--burst") && v) { o.burst = atoi(v); i++; }
         else if (!strcmp(a, "--raw") && v) { o.raw = v; i++; }
         else if (!strcmp(a, "--bench")) o.bench = 1;
+        else if (!strcmp(a, "--hold")) g_hold = 1;
         else if (!strcmp(a, "--ferns") && v) { g_extra = atoi(v); i++; }
         else if (!strcmp(a, "--kiwi-cam") && v) { g_cam_close = (float)atof(v); i++; }
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
@@ -1305,6 +1308,7 @@ int main(int argc, char **argv) {
         prev = now;
         if (!o.headless) mgs_input_poll(&in, now);
         int stepped = 0;
+        if (g_hold && o.shot && frame > o.shot_frame) acc = 0;     /* --hold: freeze the game after the shot frame so the screen can be compared with it */
         while (acc >= DT) { update(0, &in, (float)DT); acc -= DT; stepped = 1; }
         if (stepped) mgs_input_clear_pressed(&in);
         if (G.seed != seed_seen) {        /* the game started a new afternoon: rebuild the GPU forest */
@@ -1313,7 +1317,6 @@ int main(int argc, char **argv) {
             prev = now_s(); acc = 0;
         }
         double r0 = now_s();
-        g_out = (!o.headless && g.w == iw && g.h == ih) ? mgs_gl_target(&g) : 0;
         gl_render();
         if (o.bench) glFinish();
         double rms = (now_s() - r0) * 1000;
